@@ -1,0 +1,982 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#080d1a" />
+  <title>SahamTo iPad Chrome Hybrid Recovery Lab v2</title>
+  <script>
+    /**
+     * SahamTo iPad Chrome (CriOS) Hybrid Viewport Guard v2
+     * 1. تشخیص جهت واقعی (True Orientation) با تکیه بر visualViewport و زاویه سخت‌افزاری
+     * 2. تشخیص قفل ماندن clientWidth روی عرض عمودی (<= 920px) در حالت افقی
+     * 3. اعمال کلاس‌های محافظ (st-true-landscape / st-stale-viewport) برای دور زدن باگ @media (orientation)
+     * 4. اجرای پالس بازچینی بدون Reload با عرض هدف افقی واقعی (targetLandscapeWidth >= 1180)
+     */
+    (function (global) {
+      'use strict';
+
+      const CONFIG = {
+        settleDelayMs: 420,
+        cooldownMs: 2500,
+        maxAutoRetries: 2,
+        portraitMaxWidth: 920
+      };
+
+      const state = {
+        mode: 'auto', // 'normal' | 'manual' | 'auto'
+        isIPadCriOS: false,
+        isStaleLandscape: false,
+        lastRecoveryAt: 0,
+        retryCount: 0,
+        settleTimer: null,
+        listeners: new Set()
+      };
+
+      function detectIPadChrome() {
+        const ua = navigator.userAgent || '';
+        const isIPad = /iPad/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+        const isCriOS = /CriOS/.test(ua);
+        return isIPad && isCriOS;
+      }
+
+      function isUserZoomed() {
+        return window.visualViewport ? Math.abs(window.visualViewport.scale - 1) > 0.04 : false;
+      }
+
+      function getTrueOrientation() {
+        const vv = window.visualViewport;
+        const vw = vv ? vv.width : window.innerWidth;
+        const vh = vv ? vv.height : window.innerHeight;
+        const scale = vv ? vv.scale : 1;
+
+        if (Math.abs(scale - 1) <= 0.05 && vw && vh && vw !== vh) {
+          return vw > vh ? 'landscape' : 'portrait';
+        }
+        if (screen.orientation && typeof screen.orientation.type === 'string') {
+          if (screen.orientation.type.startsWith('landscape')) return 'landscape';
+          if (screen.orientation.type.startsWith('portrait')) return 'portrait';
+        }
+        if (typeof window.orientation === 'number') {
+          return Math.abs(window.orientation) === 90 ? 'portrait' : 'landscape';
+        }
+        return window.innerWidth >= window.innerHeight ? 'landscape' : 'portrait';
+      }
+
+      function evaluateViewportState() {
+        const trueOrient = getTrueOrientation();
+        const clientW = document.documentElement.clientWidth;
+        const clientH = document.documentElement.clientHeight;
+        const vv = window.visualViewport;
+        const visualW = vv ? Math.round(vv.width) : window.innerWidth;
+        const visualH = vv ? Math.round(vv.height) : window.innerHeight;
+        const zoomActive = isUserZoomed();
+
+        const stuckInPortraitWidth =
+          trueOrient === 'landscape' &&
+          !zoomActive &&
+          (clientW <= CONFIG.portraitMaxWidth || clientH > clientW);
+
+        state.isStaleLandscape = stuckInPortraitWidth;
+
+        const root = document.documentElement;
+        root.dataset.stOrientation = trueOrient;
+
+        if (state.mode === 'normal') {
+          // در حالت Normal کلاس‌های اصلاحی CSS غیرفعال می‌شوند تا باگ خالص مرورگر قابل مشاهده باشد
+          root.classList.remove('st-true-landscape', 'st-true-portrait', 'st-stale-viewport');
+        } else {
+          root.classList.toggle('st-true-landscape', trueOrient === 'landscape');
+          root.classList.toggle('st-true-portrait', trueOrient === 'portrait');
+          root.classList.toggle('st-stale-viewport', stuckInPortraitWidth);
+        }
+
+        const effectiveWidth = (state.mode !== 'normal' && stuckInPortraitWidth)
+          ? Math.max(clientW, visualW, window.screen.height || 1180)
+          : clientW;
+
+        return {
+          mode: state.mode,
+          isIPadCriOS: state.isIPadCriOS,
+          trueOrient,
+          stuckInPortraitWidth,
+          zoomActive,
+          clientW,
+          clientH,
+          visualW,
+          visualH,
+          effectiveWidth
+        };
+      }
+
+      function triggerNonReloadNudge(source) {
+        const now = Date.now();
+        if (source === 'AUTO') {
+          if (now - state.lastRecoveryAt < CONFIG.cooldownMs) {
+            return { executed: false, reason: 'COOLDOWN' };
+          }
+          if (state.retryCount >= CONFIG.maxAutoRetries) {
+            return { executed: false, reason: 'MAX_RETRIES' };
+          }
+        }
+        if (isUserZoomed()) {
+          return { executed: false, reason: 'USER_ZOOMED' };
+        }
+
+        const before = evaluateViewportState();
+        state.lastRecoveryAt = now;
+        if (source === 'AUTO') state.retryCount += 1;
+
+        const meta = document.querySelector('meta[name="viewport"]');
+        const originalContent = meta ? meta.getAttribute('content') : 'width=device-width, initial-scale=1.0, viewport-fit=cover';
+        const targetLandscapeWidth = Math.max(1180, window.screen.height || 1180);
+
+        if (meta) {
+          meta.setAttribute('content', `width=${targetLandscapeWidth}, initial-scale=1.0, viewport-fit=cover`);
+        }
+
+        const root = document.documentElement;
+        root.style.minWidth = `${targetLandscapeWidth}px`;
+        void root.offsetHeight;
+
+        requestAnimationFrame(() => {
+          root.style.minWidth = '';
+          if (meta) {
+            meta.setAttribute('content', originalContent);
+          }
+          void root.offsetHeight;
+
+          requestAnimationFrame(() => {
+            const after = evaluateViewportState();
+            window.dispatchEvent(new Event('resize'));
+            notifySubscribers({ type: 'RECOVERY_DONE', source, before, after, targetLandscapeWidth });
+          });
+        });
+
+        return { executed: true, targetLandscapeWidth };
+      }
+
+      function notifySubscribers(payload) {
+        state.listeners.forEach((cb) => {
+          try {
+            cb(payload);
+          } catch (e) {
+            console.error(e);
+          }
+        });
+      }
+
+      function scheduleCheck(triggerEvent) {
+        clearTimeout(state.settleTimer);
+        state.settleTimer = setTimeout(() => {
+          const snap = evaluateViewportState();
+          notifySubscribers({ type: 'EVALUATED', triggerEvent, snap });
+
+          if (!snap.stuckInPortraitWidth) {
+            state.retryCount = 0;
+            return;
+          }
+
+          if (state.mode === 'auto') {
+            triggerNonReloadNudge('AUTO');
+          }
+        }, CONFIG.settleDelayMs);
+      }
+
+      function setMode(newMode) {
+        state.mode = newMode;
+        state.retryCount = 0;
+        const snap = evaluateViewportState();
+        notifySubscribers({ type: 'MODE_CHANGED', mode: newMode, snap });
+        if (newMode === 'auto' && snap.stuckInPortraitWidth) {
+          triggerNonReloadNudge('AUTO');
+        }
+      }
+
+      function init() {
+        state.isIPadCriOS = detectIPadChrome();
+        const initial = evaluateViewportState();
+        notifySubscribers({ type: 'INIT', snap: initial });
+
+        window.addEventListener('orientationchange', () => {
+          state.retryCount = 0;
+          scheduleCheck('orientationchange');
+        }, { passive: true });
+
+        window.addEventListener('resize', () => scheduleCheck('resize'), { passive: true });
+
+        if (window.visualViewport) {
+          window.visualViewport.addEventListener('resize', () => scheduleCheck('visualViewport'), { passive: true });
+        }
+
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState === 'visible') {
+            scheduleCheck('visibilitychange');
+          }
+        });
+      }
+
+      global.SahamToViewportGuard = {
+        init,
+        setMode,
+        getMode: () => state.mode,
+        getState: evaluateViewportState,
+        runManualRecovery: () => triggerNonReloadNudge('MANUAL'),
+        subscribe(cb) {
+          if (typeof cb === 'function') {
+            state.listeners.add(cb);
+            return () => state.listeners.delete(cb);
+          }
+          return () => {};
+        }
+      };
+
+      init();
+    })(window);
+  </script>
+
+  <style>
+    :root {
+      --bg-canvas: #070c18;
+      --bg-surface: #0f172a;
+      --bg-card: #131d33;
+      --bg-inset: #0a101f;
+      --border: #1e293b;
+      --border-strong: #334155;
+      --text-main: #f1f5f9;
+      --text-sub: #94a3b8;
+      --cyan: #38bdf8;
+      --green: #10b981;
+      --red: #ef4444;
+      --amber: #f59e0b;
+      --font-sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Tahoma, "Vazirmatn", sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg-canvas);
+      color: var(--text-main);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.5;
+      overflow-x: clip;
+    }
+
+    .ltr {
+      direction: ltr;
+      unicode-bidi: isolate;
+      font-family: var(--font-mono);
+    }
+
+    /* ========================================================================
+       HYBRID RESPONSIVE LAYOUT (STANDARD + STALE VIEWPORT BYPASS)
+       ======================================================================== */
+    .app-shell {
+      max-width: 1520px;
+      margin: 0 auto;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    /* Sticky Top Telemetry Bar */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      background: rgba(7, 12, 24, 0.92);
+      backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--border);
+      padding: 10px 14px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .brand h1 {
+      margin: 0;
+      font-size: 1rem;
+      font-weight: 800;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .brand p {
+      margin: 2px 0 0;
+      font-size: 0.76rem;
+      color: var(--text-sub);
+    }
+
+    .hud-group {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .pill {
+      padding: 5px 10px;
+      border-radius: 8px;
+      font-size: 0.78rem;
+      font-weight: 700;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-strong);
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .pill-ok { background: rgba(16, 185, 129, 0.14); border-color: rgba(16, 185, 129, 0.45); color: var(--green); }
+    .pill-warn { background: rgba(245, 158, 11, 0.14); border-color: rgba(245, 158, 11, 0.45); color: var(--amber); }
+    .pill-err { background: rgba(239, 68, 68, 0.16); border-color: rgba(239, 68, 68, 0.45); color: var(--red); }
+    .pill-cyan { background: rgba(56, 189, 248, 0.14); border-color: rgba(56, 189, 248, 0.45); color: var(--cyan); }
+
+    /* Cards & Panels */
+    .panel {
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+    }
+
+    .panel-head {
+      padding: 10px 14px;
+      background: var(--bg-card);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .panel-head h2 {
+      margin: 0;
+      font-size: 0.94rem;
+      font-weight: 700;
+    }
+
+    .panel-body {
+      padding: 12px 14px;
+    }
+
+    /* Telemetry Grid: 2 cols -> 4 cols */
+    .telemetry-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+    }
+
+    @media (orientation: landscape) and (min-width: 768px), (min-width: 1024px) {
+      .telemetry-grid {
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+      }
+    }
+
+    /* جبران قطعی باگ CriOS زمانی که clientWidth روی 820px قفل شده است */
+    html.st-stale-viewport.st-true-landscape .telemetry-grid {
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+    }
+
+    .metric {
+      background: var(--bg-inset);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 9px 11px;
+    }
+
+    .metric-k { font-size: 0.72rem; color: var(--cyan); font-weight: 700; }
+    .metric-t { font-size: 0.74rem; color: var(--text-sub); margin-top: 2px; }
+    .metric-v { font-size: 1rem; font-weight: 800; margin-top: 4px; }
+
+    /* Mode Selector & Controls */
+    .controls-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .mode-tabs {
+      display: inline-flex;
+      background: var(--bg-inset);
+      border: 1px solid var(--border-strong);
+      border-radius: 9px;
+      padding: 3px;
+      gap: 4px;
+    }
+
+    .mode-btn {
+      border: none;
+      background: transparent;
+      color: var(--text-sub);
+      font-family: inherit;
+      font-size: 0.8rem;
+      font-weight: 700;
+      padding: 6px 12px;
+      border-radius: 7px;
+      cursor: pointer;
+    }
+
+    .mode-btn.active {
+      background: var(--cyan);
+      color: #05101f;
+    }
+
+    .btn {
+      border: 1px solid var(--border-strong);
+      background: var(--bg-card);
+      color: var(--text-main);
+      font-family: inherit;
+      font-size: 0.8rem;
+      font-weight: 700;
+      padding: 7px 13px;
+      border-radius: 8px;
+      cursor: pointer;
+    }
+
+    .btn-primary {
+      background: linear-gradient(135deg, #0284c7, #2563eb);
+      border-color: rgba(56, 189, 248, 0.5);
+      color: #fff;
+    }
+
+    /* SahamTo Financial Workspace Shell */
+    .sahamto-layout-shell {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 12px;
+    }
+
+    @media (orientation: landscape) and (min-width: 768px), (min-width: 1024px) {
+      .sahamto-layout-shell {
+        grid-template-columns: 220px minmax(0, 1fr);
+      }
+    }
+
+    /* جبران سایدبار در حالت قفل‌شده کروم آیپد */
+    html.st-stale-viewport.st-true-landscape .sahamto-layout-shell {
+      grid-template-columns: 220px minmax(0, 1fr);
+    }
+
+    .sidebar {
+      background: var(--bg-inset);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .sidebar-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    @media (orientation: landscape) and (min-width: 768px), (min-width: 1024px) {
+      .sidebar-links { flex-direction: column; }
+    }
+
+    html.st-stale-viewport.st-true-landscape .sidebar-links {
+      flex-direction: column;
+    }
+
+    .s-link {
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      color: var(--text-sub);
+      padding: 7px 10px;
+      border-radius: 7px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      display: flex;
+      justify-content: space-between;
+    }
+
+    .s-link.active {
+      border-color: rgba(56, 189, 248, 0.45);
+      color: var(--cyan);
+      background: rgba(56, 189, 248, 0.08);
+    }
+
+    /* KPI Dashboard Grid: 2 cols in Portrait -> 4 cols in Landscape (even when CriOS locks at 820px) */
+    .sahamto-dashboard-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+    }
+
+    @media (orientation: landscape) and (min-width: 768px), (min-width: 1024px) {
+      .sahamto-dashboard-grid {
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+      }
+    }
+
+    html.st-stale-viewport.st-true-landscape .sahamto-dashboard-grid {
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+    }
+
+    .kpi-box {
+      background: var(--bg-inset);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 10px;
+    }
+
+    .kpi-title { font-size: 0.74rem; color: var(--text-sub); }
+    .kpi-num { font-size: 1.05rem; font-weight: 800; margin-top: 3px; }
+    .up { color: var(--green); }
+    .down { color: var(--red); }
+
+    /* Chart + Watchlist Split */
+    .analytical-split {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 12px;
+      margin-top: 12px;
+    }
+
+    @media (orientation: landscape) and (min-width: 768px), (min-width: 1024px) {
+      .analytical-split {
+        grid-template-columns: 1.35fr 1fr;
+      }
+    }
+
+    html.st-stale-viewport.st-true-landscape .analytical-split {
+      grid-template-columns: 1.35fr 1fr;
+    }
+
+    .sub-card {
+      background: var(--bg-inset);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px;
+      min-width: 0;
+    }
+
+    .canvas-wrap {
+      width: 100%;
+      height: 210px;
+      background: #050812;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      margin-top: 8px;
+      overflow: hidden;
+    }
+
+    #sahamtoCanvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+
+    .table-wrap {
+      overflow-x: auto;
+      margin-top: 8px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.78rem;
+      text-align: right;
+    }
+
+    th, td {
+      padding: 7px 9px;
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+    }
+
+    th { background: var(--bg-card); color: var(--text-sub); }
+
+    /* Console Log */
+    .log-box {
+      background: #040710;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      height: 210px;
+      overflow-y: auto;
+      padding: 8px;
+      font-family: var(--font-mono);
+      font-size: 0.73rem;
+      direction: ltr;
+      text-align: left;
+      color: #cbd5e1;
+    }
+
+    .log-line {
+      padding: 3px 0;
+      border-bottom: 1px solid rgba(30, 41, 59, 0.5);
+    }
+  </style>
+</head>
+<body>
+
+  <header class="topbar">
+    <div class="brand">
+      <h1>
+        <span>آزمایشگاه هیبریدی سهام‌تو (v2)</span>
+        <span class="ltr" style="color:var(--cyan); font-size:0.82rem;">SahamTo Hybrid Viewport Guard</span>
+      </h1>
+      <p>رفع قطعی مشکل قفل شدن چیدمان افقی در iPad Chrome بدون نیاز به Reload صفحه</p>
+    </div>
+
+    <div class="hud-group">
+      <span class="pill pill-cyan ltr" id="hudTrueOrient">TRUE: DETECTING</span>
+      <span class="pill ltr" id="hudClientDim">client: -×-</span>
+      <span class="pill ltr" id="hudVisualDim">visual: -×-</span>
+      <span class="pill pill-ok ltr" id="hudGuardStatus">GUARD READY</span>
+    </div>
+  </header>
+
+  <main class="app-shell">
+
+    <!-- Control & Mode Bar -->
+    <section class="panel">
+      <div class="panel-head">
+        <h2>۱. کنترل حالت محافظ ویوپورت و تست مقایسه</h2>
+        <span class="ltr" style="font-size:0.75rem; color:var(--text-sub);" id="uaSummary">UA: Detecting...</span>
+      </div>
+      <div class="panel-body">
+        <div class="controls-row">
+          <div class="mode-tabs" role="tablist">
+            <button type="button" class="mode-btn" data-mode="normal">Normal (بدون محافظ)</button>
+            <button type="button" class="mode-btn" data-mode="manual">Manual (دستی)</button>
+            <button type="button" class="mode-btn active" data-mode="auto">Auto Hybrid (پیش‌فرض سهام‌تو)</button>
+          </div>
+
+          <div style="display:flex; flex-wrap:wrap; gap:8px;">
+            <button type="button" class="btn btn-primary" id="btnManualNudge">اجرای پالس بازیابی (Manual Nudge)</button>
+            <button type="button" class="btn" id="btnExportTxt">خروجی گزارش TXT</button>
+          </div>
+        </div>
+        <p style="margin:8px 0 0; font-size:0.78rem; color:var(--text-sub);">
+          <strong>نحوه کار در حالت Auto Hybrid:</strong> حتی اگر موتور <code>WKWebView</code> در کروم آیپد مقدار <code>clientWidth</code> را روی <code>820px</code> و <code>@media (orientation)</code> را روی <code>portrait</code> قفل کند، ماژول با تشخیص جهت واقعی (<code>st-true-landscape</code> + <code>st-stale-viewport</code>) بلافاصله سایدبار، گرید ۴ستونه و نمودار سهام‌تو را به چیدمان افقی می‌برد.
+        </p>
+      </div>
+    </section>
+
+    <!-- Telemetry Cards -->
+    <section class="panel">
+      <div class="panel-head">
+        <h2>۲. تله‌متری زنده ویوپورت و وضعیت کلاس‌های محافظ</h2>
+        <span class="ltr" style="font-size:0.75rem; color:var(--cyan);" id="htmlClassesReadout">html classes: -</span>
+      </div>
+      <div class="panel-body">
+        <div class="telemetry-grid">
+          <div class="metric">
+            <div class="metric-k ltr">documentElement.clientWidth × Height</div>
+            <div class="metric-t">ابعاد گزارش‌شده توسط مرورگر</div>
+            <div class="metric-v ltr" id="mClient">- × -</div>
+          </div>
+          <div class="metric">
+            <div class="metric-k ltr">visualViewport.width × height</div>
+            <div class="metric-t">ابعاد واقعی نمای قابل مشاهده</div>
+            <div class="metric-v ltr" id="mVisual">- × -</div>
+          </div>
+          <div class="metric">
+            <div class="metric-k ltr">CSS @media vs True Orientation</div>
+            <div class="metric-t">مدیا کوئری مرورگر در برابر جهت واقعی</div>
+            <div class="metric-v ltr" id="mOrient">- / -</div>
+          </div>
+          <div class="metric">
+            <div class="metric-k ltr">Active KPI Grid Columns</div>
+            <div class="metric-t">تعداد ستون‌های واقعی داشبورد سهام‌تو</div>
+            <div class="metric-v ltr" id="mCols">- cols</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SahamTo Simulated Dashboard -->
+    <section class="panel">
+      <div class="panel-head">
+        <h2>۳. پیش‌نمایش زنده داشبورد تحلیلی سهام‌تو (واکنش‌گرا در برابر باگ CriOS)</h2>
+        <span class="ltr" style="font-size:0.75rem; color:var(--text-sub);" id="workspaceDims">Layout: -</span>
+      </div>
+      <div class="panel-body">
+        <div class="sahamto-layout-shell" id="sahamtoShell">
+          <aside class="sidebar">
+            <strong style="font-size:0.84rem;">منوی تحلیلی سهام‌تو</strong>
+            <div class="sidebar-links">
+              <div class="s-link active"><span>نمای کلی بازار</span><span class="ltr">TEPIX</span></div>
+              <div class="s-link"><span>تابلوخوانی و فیلتر</span><span class="ltr">LIVE</span></div>
+              <div class="s-link"><span>نقشه سلسله‌مراتبی</span><span class="ltr">MAP</span></div>
+              <div class="s-link"><span>امتیاز بنیادی ۳۸۶ نماد</span><span class="ltr">SCORE</span></div>
+            </div>
+          </aside>
+
+          <div>
+            <!-- 4-Column KPI Grid in Landscape -->
+            <div class="sahamto-dashboard-grid" id="sahamtoKpiGrid">
+              <div class="kpi-box">
+                <div class="kpi-title">شاخص کل بورس</div>
+                <div class="kpi-num ltr">2,261,450</div>
+                <div class="ltr up" style="font-size:0.74rem; font-weight:700;">+1.48%</div>
+              </div>
+              <div class="kpi-box">
+                <div class="kpi-title">ارزش معاملات خرد</div>
+                <div class="kpi-num ltr">8,420 B</div>
+                <div class="ltr up" style="font-size:0.74rem; font-weight:700;">+12.4%</div>
+              </div>
+              <div class="kpi-box">
+                <div class="kpi-title">ورود پول حقیقی</div>
+                <div class="kpi-num ltr">+645 B</div>
+                <div class="ltr up" style="font-size:0.74rem; font-weight:700;">مثبت</div>
+              </div>
+              <div class="kpi-box">
+                <div class="kpi-title">نمادهای مثبت بازار</div>
+                <div class="kpi-num ltr">74%</div>
+                <div class="ltr" style="font-size:0.74rem; color:var(--cyan);">286 از 386</div>
+              </div>
+            </div>
+
+            <!-- Chart & Watchlist -->
+            <div class="analytical-split">
+              <div class="sub-card">
+                <div style="display:flex; justify-content:space-between; align-items:center; font-size:0.82rem; font-weight:700;">
+                  <span>نمودار تکنیکال شاخص (Canvas)</span>
+                  <span class="ltr" style="font-size:0.73rem; color:var(--cyan);" id="canvasDimLabel">0×0</span>
+                </div>
+                <div class="canvas-wrap" id="canvasContainer">
+                  <canvas id="sahamtoCanvas"></canvas>
+                </div>
+              </div>
+
+              <div class="sub-card">
+                <div style="font-size:0.82rem; font-weight:700;">دیده‌بان نمادهای فلزی و معدنی</div>
+                <div class="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>نماد</th>
+                        <th>قیمت پایانی</th>
+                        <th>تغییر</th>
+                        <th>امتیاز</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr><td style="font-weight:700; color:var(--cyan);">فملی</td><td class="ltr">9,120</td><td class="ltr up">+2.1%</td><td class="ltr">88/100</td></tr>
+                      <tr><td style="font-weight:700; color:var(--cyan);">کچاد</td><td class="ltr">6,480</td><td class="ltr up">+1.6%</td><td class="ltr">84/100</td></tr>
+                      <tr><td style="font-weight:700; color:var(--cyan);">کگل</td><td class="ltr">7,890</td><td class="ltr down">-0.5%</td><td class="ltr">81/100</td></tr>
+                      <tr><td style="font-weight:700; color:var(--cyan);">کاما</td><td class="ltr">14,250</td><td class="ltr up">+3.4%</td><td class="ltr">91/100</td></tr>
+                      <tr><td style="font-weight:700; color:var(--cyan);">کبافق</td><td class="ltr">22,100</td><td class="ltr up">+1.9%</td><td class="ltr">86/100</td></tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Event Logger -->
+    <section class="panel">
+      <div class="panel-head">
+        <h2>۴. ثبت رویدادها و عملکرد ماژول</h2>
+        <button type="button" class="btn" id="btnClearLog" style="padding:4px 10px; font-size:0.74rem;">پاک‌سازی</button>
+      </div>
+      <div class="panel-body">
+        <div class="log-box" id="logConsole"></div>
+      </div>
+    </section>
+
+  </main>
+
+  <script>
+    (function () {
+      'use strict';
+
+      const logs = [];
+      const logConsole = document.getElementById('logConsole');
+      const portraitMql = window.matchMedia('(orientation: portrait)');
+
+      function addLog(msg) {
+        const now = new Date();
+        const ts = now.toTimeString().split(' ')[0] + '.' + String(now.getMilliseconds()).padStart(3, '0');
+        const line = `[${ts}] ${msg}`;
+        logs.push(line);
+        if (logs.length > 300) logs.shift();
+
+        const div = document.createElement('div');
+        div.className = 'log-line';
+        div.textContent = line;
+        logConsole.appendChild(div);
+        logConsole.scrollTop = logConsole.scrollHeight;
+      }
+
+      function drawChart() {
+        const container = document.getElementById('canvasContainer');
+        const canvas = document.getElementById('sahamtoCanvas');
+        if (!container || !canvas) return;
+
+        const rect = container.getBoundingClientRect();
+        const w = Math.max(120, Math.floor(rect.width));
+        const h = Math.max(100, Math.floor(rect.height));
+        const dpr = Math.min(window.devicePixelRatio || 1, 3);
+
+        canvas.width = Math.floor(w * dpr);
+        canvas.height = Math.floor(h * dpr);
+        document.getElementById('canvasDimLabel').textContent = `${w}×${h}px`;
+
+        const ctx = canvas.getContext('2d');
+        ctx.save();
+        ctx.scale(dpr, dpr);
+
+        ctx.fillStyle = '#050812';
+        ctx.fillRect(0, 0, w, h);
+
+        const data = [2110, 2128, 2122, 2145, 2160, 2154, 2178, 2192, 2188, 2215, 2234, 2248, 2261];
+        const min = Math.min(...data) * 0.995;
+        const max = Math.max(...data) * 1.005;
+        const pad = 18;
+
+        ctx.beginPath();
+        data.forEach((v, i) => {
+          const x = pad + (i / (data.length - 1)) * (w - pad * 2);
+          const y = pad + (h - pad * 2) * (1 - (v - min) / (max - min));
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        });
+        ctx.strokeStyle = '#38bdf8';
+        ctx.lineWidth = 2.5;
+        ctx.stroke();
+
+        ctx.fillStyle = '#94a3b8';
+        ctx.font = '11px monospace';
+        ctx.fillText(`TEPIX | Canvas Width: ${w}px`, 12, 16);
+        ctx.restore();
+      }
+
+      function refreshUI() {
+        const snap = window.SahamToViewportGuard.getState();
+        const cssOrient = portraitMql.matches ? 'PORTRAIT' : 'LANDSCAPE';
+        const trueOrient = snap.trueOrient.toUpperCase();
+
+        const kpiGrid = document.getElementById('sahamtoKpiGrid');
+        const colsStr = window.getComputedStyle(kpiGrid).gridTemplateColumns;
+        const actualCols = colsStr && colsStr !== 'none' ? colsStr.trim().split(/\s+/).length : 0;
+
+        document.getElementById('hudTrueOrient').textContent = `TRUE: ${trueOrient}`;
+        document.getElementById('hudClientDim').textContent = `client: ${snap.clientW}×${snap.clientH}`;
+        document.getElementById('hudVisualDim').textContent = `visual: ${snap.visualW}×${snap.visualH}`;
+
+        const statusEl = document.getElementById('hudGuardStatus');
+        statusEl.className = 'pill ltr';
+        if (snap.stuckInPortraitWidth && snap.mode !== 'normal') {
+          statusEl.classList.add('pill-warn');
+          statusEl.textContent = 'BYPASS ACTIVE (CriOS LOCKED)';
+        } else if (snap.stuckInPortraitWidth && snap.mode === 'normal') {
+          statusEl.classList.add('pill-err');
+          statusEl.textContent = 'BUG EXPOSED (UNPROTECTED)';
+        } else {
+          statusEl.classList.add('pill-ok');
+          statusEl.textContent = 'SYNCHRONIZED';
+        }
+
+        document.getElementById('mClient').textContent = `${snap.clientW} × ${snap.clientH}`;
+        document.getElementById('mVisual').textContent = `${snap.visualW} × ${snap.visualH}`;
+        document.getElementById('mOrient').textContent = `@media:${cssOrient} / True:${trueOrient}`;
+        document.getElementById('mCols').textContent = `${actualCols} cols`;
+        document.getElementById('htmlClassesReadout').textContent =
+          `html classes: "${document.documentElement.className || 'none'}"`;
+
+        const shellRect = document.getElementById('sahamtoShell').getBoundingClientRect();
+        document.getElementById('workspaceDims').textContent =
+          `Shell: ${Math.round(shellRect.width)}×${Math.round(shellRect.height)} | Grid: ${actualCols} cols`;
+
+        drawChart();
+      }
+
+      document.getElementById('uaSummary').textContent =
+        window.SahamToViewportGuard.getState().isIPadCriOS
+          ? 'Detected: iPadOS Chrome (CriOS)'
+          : `Browser: ${navigator.platform || 'Desktop'}`;
+
+      window.SahamToViewportGuard.subscribe((event) => {
+        if (event.type === 'RECOVERY_DONE') {
+          addLog(
+            `[${event.source}] Nudge executed (targetWidth=${event.targetLandscapeWidth}) | client: ${event.before.clientW}x${event.before.clientH} -> ${event.after.clientW}x${event.after.clientH} | stale=${event.after.stuckInPortraitWidth}`
+          );
+        } else if (event.type === 'EVALUATED') {
+          addLog(
+            `Evaluated (${event.triggerEvent}) | trueOrient=${event.snap.trueOrient} | client=${event.snap.clientW}x${event.snap.clientH} | visual=${event.snap.visualW}x${event.snap.visualH} | stale=${event.snap.stuckInPortraitWidth}`
+          );
+        } else if (event.type === 'MODE_CHANGED') {
+          addLog(`Mode switched to: ${event.mode.toUpperCase()}`);
+        }
+        requestAnimationFrame(refreshUI);
+      });
+
+      document.querySelectorAll('.mode-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          document.querySelectorAll('.mode-btn').forEach((b) => b.classList.remove('active'));
+          btn.classList.add('active');
+          window.SahamToViewportGuard.setMode(btn.getAttribute('data-mode'));
+        });
+      });
+
+      document.getElementById('btnManualNudge').addEventListener('click', () => {
+        window.SahamToViewportGuard.runManualRecovery();
+      });
+
+      document.getElementById('btnClearLog').addEventListener('click', () => {
+        logs.length = 0;
+        logConsole.innerHTML = '';
+        addLog('Log cleared.');
+      });
+
+      document.getElementById('btnExportTxt').addEventListener('click', () => {
+        const snap = window.SahamToViewportGuard.getState();
+        const header = [
+          'SahamTo Hybrid Viewport Guard v2 - Report',
+          `Time: ${new Date().toISOString()}`,
+          `UA: ${navigator.userAgent}`,
+          `Mode: ${snap.mode}`,
+          `True Orientation: ${snap.trueOrient}`,
+          `clientWidth x Height: ${snap.clientW} x ${snap.clientH}`,
+          `visualViewport: ${snap.visualW} x ${snap.visualH}`,
+          `Stale Viewport Detected: ${snap.stuckInPortraitWidth}`,
+          `HTML Classes: ${document.documentElement.className}`,
+          '----------------------------------------'
+        ];
+        const blob = new Blob([header.concat(logs).join('\n')], { type: 'text/plain;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `sahamto-hybrid-viewport-v2-${Date.now()}.txt`;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+      });
+
+      if ('ResizeObserver' in window) {
+        const ro = new ResizeObserver(() => drawChart());
+        ro.observe(document.getElementById('canvasContainer'));
+      }
+
+      window.addEventListener('load', () => {
+        addLog('SahamTo Hybrid Viewport Lab v2 initialized.');
+        refreshUI();
+      });
+    })();
+  </script>
+</body>
+</html>
